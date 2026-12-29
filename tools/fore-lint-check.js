@@ -27,6 +27,21 @@ function nextHasThen(lines, i) {
 	return false;
 }
 
+// ПАТЧ vba2fore (4): строка кода без комментариев и содержимого строковых
+// литералов — ключевые слова в текстах сообщений и в комментариях не должны
+// открывать блоки.
+function scrubForBalance(line) {
+	let res = '';
+	let inStr = false;
+	for (let j = 0; j < line.length; j++) {
+		const ch = line[j];
+		if (ch === '"') { inStr = !inStr; res += '"'; continue; }
+		if (!inStr && ch === '/' && line[j + 1] === '/') break;
+		res += inStr ? ' ' : ch;
+	}
+	return res;
+}
+
 function lint(text) {
 	const diagnostics = [];
 	const lines = text.split(/\r?\n/);
@@ -39,15 +54,24 @@ function lint(text) {
 			return -1;
 		};
 
+		const __sc = lines.map(scrubForBalance);
 		for (let i = 0; i < lines.length; i++) {
-			const line = lines[i];
+			const line = __sc[i];
 			const upper = line.trim().toUpperCase();
 
 			// Открывающие блоки
-			if (upper.startsWith('BEGIN')) {
+			const __blk = /^(?:PUBLIC\s+|PRIVATE\s+|PROTECTED\s+)?(CLASS|NAMESPACE|ENUM|INTERFACE)\b/.exec(upper);
+			if (__blk) {
+				// ПАТЧ vba2fore (5): Class / Namespace / Enum / Interface — блоки
+				const kw = __blk[1].charAt(0) + __blk[1].slice(1).toLowerCase();
+				stack.push({ type: __blk[1].toLowerCase(), line: i, keyword: kw });
+			} else if (upper.startsWith('REPEAT')) {
+				// ПАТЧ vba2fore (6): Repeat … Until — цикл с постусловием
+				stack.push({ type: 'repeat', line: i, keyword: 'Repeat' });
+			} else if (upper.startsWith('BEGIN')) {
 				stack.push({ type: 'begin', line: i, keyword: 'Begin' });
-			} else if (upper.startsWith('IF ') || upper.includes(' IF ')) {
-				if (upper.includes(' THEN') || nextHasThen(lines, i)) {
+			} else if ((upper.startsWith('IF ') || upper.includes(' IF ')) && !upper.startsWith('ELSE')) {
+				if (upper.includes(' THEN') || nextHasThen(__sc, i)) {
 					stack.push({ type: 'if', line: i, keyword: 'If' });
 				}
 			} else if (upper.startsWith('TRY')) {
@@ -56,7 +80,7 @@ function lint(text) {
 				if (upper.includes(' DO')) stack.push({ type: 'for', line: i, keyword: 'For' });
 			} else if (upper.startsWith('WHILE ') || upper.includes(' WHILE ')) {
 				if (upper.includes(' DO')) stack.push({ type: 'while', line: i, keyword: 'While' });
-			} else if (upper.startsWith('CASE ') || upper.includes(' CASE ')) {
+			} else if (upper.startsWith('CASE ') || (upper.includes(' CASE ') && !upper.startsWith('SELECT'))) {
 				const caseMatch = line.match(/\bCASE\b/i);
 				if (caseMatch && caseMatch.index !== undefined) {
 					const beforeCase = line.substring(0, caseMatch.index);
@@ -73,7 +97,7 @@ function lint(text) {
 				const endMatch = upper.match(/^END\s+(\w+)/);
 				if (endMatch) {
 					const endType = endMatch[1].toLowerCase();
-					if (endType === 'function' || endType === 'sub' || endType === 'procedure') {
+					if (endType === 'function' || endType === 'sub' || endType === 'procedure' || endType === 'constructor' || endType === 'get' || endType === 'set') {
 						const bi = findLastIndex(it => it.type === 'begin');
 						if (bi >= 0) stack.splice(bi, 1);
 						else diagnostics.push({ line: i, message: 'Несоответствующий End: нет открывающего Begin' });
@@ -96,13 +120,30 @@ function lint(text) {
 						const wi = findLastIndex(it => it.type === 'while');
 						if (wi >= 0) stack.splice(wi, 1);
 					} else if (endType === 'select' || endType === 'case') {
-						const ci = findLastIndex(it => it.type === 'case');
-						if (ci >= 0) stack.splice(ci, 1);
+						// ПАТЧ vba2fore (3): End Select закрывает ВСЕ открытые ветки Case
+						for (;;) {
+							const ci = findLastIndex(it => it.type === 'case');
+							if (ci < 0) break;
+							stack.splice(ci, 1);
+							if (endType === 'case') break;
+						}
+					} else if (endType === 'class' || endType === 'namespace'
+						|| endType === 'enum' || endType === 'interface') {
+						// ПАТЧ vba2fore (5): Class / Namespace / Enum / Interface
+						const bi = findLastIndex(it => it.type === endType);
+						if (bi >= 0) stack.splice(bi, 1);
+						else diagnostics.push({ line: i,
+							message: 'Несоответствующий End ' + endType + ': нет открывающего блока' });
 					}
 				}
 			} else if (upper === 'END') {
 				const bi = findLastIndex(it => it.type === 'begin');
 				if (bi >= 0) stack.splice(bi, 1);
+			} else if (upper.startsWith('UNTIL')) {
+				// ПАТЧ vba2fore (6): Until закрывает Repeat
+				const ri = findLastIndex(it => it.type === 'repeat');
+				if (ri >= 0) stack.splice(ri, 1);
+				else diagnostics.push({ line: i, message: 'Until без соответствующего Repeat' });
 			} else if (upper.startsWith('EXCEPT')) {
 				const ti = findLastIndex(it => it.type === 'try');
 				if (ti < 0) diagnostics.push({ line: i, message: 'Except без соответствующего Try' });
@@ -196,6 +237,9 @@ function nullComparisonNotes(text) {
 	const lines = text.split(/\r?\n/);
 	for (let i = 0; i < lines.length; i++) {
 		const line = lines[i];
+		// ПАТЧ vba2fore (7): сравнение с Null ищем только в условиях — объявления
+		// параметров вида «A2: Variant = Null» это не сравнение.
+		if (!/(^|\s|\()(If|ElseIf|While|Until)\b/i.test(line) && !/\bThen\b/i.test(line)) continue;
 		let inStr = false;
 		for (let j = 0; j < line.length; j++) {
 			const ch = line[j];
